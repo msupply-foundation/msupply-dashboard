@@ -33,7 +33,8 @@ param(
   [string]$BackupRoot = 'C:\mSupply-upgrade-backup',
   [int]$MigrationTimeoutMin = 30,
   [switch]$Rollback,
-  [string]$BackupDir
+  [string]$BackupDir,
+  [switch]$IgnoreLastRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,7 +59,7 @@ $OurPluginIds = @(
 )
 # Plugins no longer in the build. Moved out only when not in use.
 $ObsoletePluginIds = @(
-  'msupplyfoundation-datasource'   # report scheduler; the table export also uses it
+  'msupplyfoundation-datasource'   # report scheduler app (the 8.5 table exported through it; the new table does not)
 )
 # Plugins the build ships unsigned.
 $UnsignedIds = @(
@@ -70,7 +71,8 @@ $UnsignedIds = @(
 # after the upgrade are expected and shown apart from new errors.
 $NotInBuildIds = @(
   'msupply-horizontal-bar',
-  'msupplyfoundation-datasource'   # report scheduler
+  'msupplyfoundation-datasource',  # report scheduler app
+  'msupplyfoundation-scheduler'    # its backend, the name Grafana 13 logs
 )
 # Datasources in public\app\plugins\datasource whose program is inside
 # grafana.exe in 13. No exe in their folder is normal, not a sign of an old copy.
@@ -110,6 +112,12 @@ $script:RollbackDir = $BackupDir
 $script:StepItems = @{}
 $script:StepState = @{}
 $script:CurStep = $null
+$script:IniEnc = $null         # encoding custom.ini was read in
+$script:BackupStarted = $false # this run stopped the service for the backup
+$script:BackupOk = $false      # this run has a complete, checked backup
+$script:SvcWasRunning = $false
+$script:SetupOpen = $false
+$script:FailedSteps = @()
 
 # =================================================================== ui-aware basics
 
@@ -120,6 +128,15 @@ function Wait-Sec([double]$Seconds) {
   $until = (Get-Date).AddSeconds($Seconds)
   do {
     if ($script:StopAsked) { Fail 'Stopped by user.' }
+    if ($script:Ui) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+    else { Start-Sleep -Milliseconds 200 }
+  } while ((Get-Date) -lt $until)
+}
+
+# Same, but a Stop does not end it: for waits that must not be cut short.
+function Wait-Quiet([double]$Seconds) {
+  $until = (Get-Date).AddSeconds($Seconds)
+  do {
     if ($script:Ui) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
     else { Start-Sleep -Milliseconds 200 }
   } while ((Get-Date) -lt $until)
@@ -254,7 +271,7 @@ function ConvertTo-Arg([string]$a) {
 }
 
 # Run a program, keep the window alive, return exit code and output lines.
-function Invoke-Exe([string]$Exe, [string[]]$ArgList, [string]$WorkDir) {
+function Invoke-Exe([string]$Exe, [string[]]$ArgList, [string]$WorkDir, [int]$TimeoutSec = 0) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Exe
   $psi.Arguments = (@($ArgList | ForEach-Object { ConvertTo-Arg $_ }) -join ' ')
@@ -266,9 +283,11 @@ function Invoke-Exe([string]$Exe, [string[]]$ArgList, [string]$WorkDir) {
   $proc = [System.Diagnostics.Process]::Start($psi)
   $o = $proc.StandardOutput.ReadToEndAsync()
   $e = $proc.StandardError.ReadToEndAsync()
+  $killAt = $(if ($TimeoutSec -gt 0) { (Get-Date).AddSeconds($TimeoutSec) } else { $null })
   while (-not $proc.HasExited) {
     if ($script:Ui) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
     else { Start-Sleep -Milliseconds 100 }
+    if ($killAt -and (Get-Date) -gt $killAt) { try { $proc.Kill() } catch { }; Fail "$([IO.Path]::GetFileName($Exe)) gave no answer in $TimeoutSec s." }
   }
   $proc.WaitForExit()
   $lines = @(($o.Result + "`n" + $e.Result) -split "`r?`n" | Where-Object { $_ -ne '' })
@@ -279,12 +298,12 @@ function Get-Md5([string]$Path) { (Get-FileHash -Path $Path -Algorithm MD5).Hash
 
 function Get-Svc { Get-Service -Name $ServiceName -ErrorAction SilentlyContinue }
 
-function Stop-Dashboard {
+function Stop-Dashboard([switch]$NoStop) {
   $svc = Get-Svc
   if ($svc -and $svc.Status -ne 'Stopped') {
     if ($svc.Status -ne 'StopPending') { $svc.Stop() }
     $until = (Get-Date).AddMinutes(3)
-    do { Wait-Sec 1; $svc.Refresh() } while ($svc.Status -ne 'Stopped' -and (Get-Date) -lt $until)
+    do { if ($NoStop) { Wait-Quiet 1 } else { Wait-Sec 1 }; $svc.Refresh() } while ($svc.Status -ne 'Stopped' -and (Get-Date) -lt $until)
     if ($svc.Status -ne 'Stopped') { Fail 'The service did not stop in 3 minutes.' }
   }
   Log 'Service stopped.'
@@ -316,15 +335,19 @@ public class TrustAllCerts : ICertificatePolicy {
 }
 
 function Get-ServerUrl {
-  $proto = $null; $port = $null
+  $proto = $null; $port = $null; $addr = $null
   if (Test-Path $CustomIni) {
-    $lines = Get-Content -Path $CustomIni
-    $proto = Get-IniValue $lines 'server' 'protocol'
-    $port  = Get-IniValue $lines 'server' 'http_port'
+    $lines = Read-Ini
+    $proto = Get-GoIniValue (Get-IniValue $lines 'server' 'protocol')
+    $port  = Get-GoIniValue (Get-IniValue $lines 'server' 'http_port')
+    $addr  = Get-GoIniValue (Get-IniValue $lines 'server' 'http_addr')
   }
   if (-not $proto) { $proto = 'http' }
   if (-not $port)  { $port = '3000' }
-  return '{0}://127.0.0.1:{1}' -f $proto, $port
+  # With http_addr set to one address, Grafana does not answer on 127.0.0.1.
+  if (-not $addr -or $addr -eq '0.0.0.0' -or $addr -eq '::' -or $addr -eq '[::]' -or $addr -eq 'localhost') { $addr = '127.0.0.1' }
+  elseif ($addr -match ':' -and $addr -notmatch '^\[') { $addr = "[$addr]" }
+  return '{0}://{1}:{2}' -f $proto, $addr, $port
 }
 
 function Get-Health {
@@ -461,14 +484,42 @@ function Set-IniValue([string[]]$Lines, [string]$Section, [string]$Key, [string]
   return $list.ToArray()
 }
 
+# custom.ini is read and written in the encoding it already has (UTF-8 with or
+# without BOM, UTF-16, or the Windows ANSI code page), so no character changes.
+function Get-TextEncoding([byte[]]$Bytes) {
+  if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { return (New-Object Text.UTF8Encoding($true)) }
+  if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) { return (New-Object Text.UnicodeEncoding($false, $true)) }
+  if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) { return (New-Object Text.UnicodeEncoding($true, $true)) }
+  try {
+    [void](New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes)   # throws if not valid UTF-8
+    return (New-Object Text.UTF8Encoding($false))
+  } catch { }
+  if ($PSVersionTable.PSVersion.Major -le 5) { return [Text.Encoding]::Default }
+  return [Text.Encoding]::GetEncoding(1252)
+}
+
+function Read-Ini {
+  $bytes = [IO.File]::ReadAllBytes($CustomIni)
+  $enc = Get-TextEncoding $bytes
+  $script:IniEnc = $enc
+  $text = $enc.GetString($bytes)
+  if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+  if ($text -eq '') { return @() }
+  $lines = @($text -split "`r?`n")
+  if ($lines.Count -gt 1 -and $lines[-1] -eq '') { $lines = @($lines[0..($lines.Count - 2)]) }
+  return $lines
+}
+
 function Save-Ini([string[]]$Lines) {
-  [IO.File]::WriteAllLines($CustomIni, $Lines, (New-Object Text.UTF8Encoding $false))
+  $enc = $script:IniEnc
+  if (-not $enc) { $enc = New-Object Text.UTF8Encoding($false) }
+  [IO.File]::WriteAllLines($CustomIni, $Lines, $enc)
 }
 
 function Get-IniGaps([string[]]$Lines) {
   $gaps = @()
   $allow = Get-IniValue $Lines 'plugins' 'allow_loading_unsigned_plugins'
-  $ids = @(); if ($allow) { $ids = $allow.Trim('"') -split ',' | ForEach-Object { $_.Trim() } }
+  $ids = @(); if ($allow) { $ids = @($allow.Trim('"') -split ',' | ForEach-Object { $_.Trim() }) }
   foreach ($id in $UnsignedIds) { if ($ids -notcontains $id) { $gaps += "unsigned list: $id" } }
   foreach ($k in $IniKeys) { if ((Get-IniValue $Lines $k[0] $k[1]) -ne $k[2]) { $gaps += "[$($k[0])] $($k[1])" } }
   return $gaps
@@ -476,7 +527,8 @@ function Get-IniGaps([string[]]$Lines) {
 
 function Repair-Ini([string[]]$Lines) {
   $allow = Get-IniValue $Lines 'plugins' 'allow_loading_unsigned_plugins'
-  $ids = @(); if ($allow) { $ids = $allow.Trim('"') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } }
+  # @(): with one id the pipeline gives a string, and += would glue the ids together.
+  $ids = @(); if ($allow) { $ids = @($allow.Trim('"') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
   foreach ($id in $UnsignedIds) { if ($ids -notcontains $id) { $ids += $id } }
   $Lines = Set-IniValue $Lines 'plugins' 'allow_loading_unsigned_plugins' ($ids -join ',')
   foreach ($k in $IniKeys) { $Lines = Set-IniValue $Lines $k[0] $k[1] $k[2] }
@@ -574,15 +626,96 @@ function Get-ErrorKinds([string[]]$Lines) {
 function Get-InstalledVersion {
   $h = Get-Health
   if ($h -and $h.version) { return [version]($h.version -replace '[^\d\.].*$', '') }
-  foreach ($exe in 'bin\grafana.exe', 'bin\grafana-server.exe') {
-    $p = Join-Path $AppDir $exe
+  return (Get-ExeVersion $AppDir)
+}
+
+# Version of the Grafana program in an install folder (the live one or a backup copy).
+# -NewOnly: only bin\grafana.exe. After an upgrade the old bin\grafana-server.exe
+# is still there and would give the old version.
+function Get-ExeVersion([string]$Root, [switch]$NewOnly) {
+  foreach ($exe in $(if ($NewOnly) { @('bin\grafana.exe') } else { @('bin\grafana.exe', 'bin\grafana-server.exe') })) {
+    $p = Join-Path $Root $exe
     if (Test-Path $p) {
-      $r = Invoke-Exe $p @('-v')
-      $m = [regex]::Match(($r.Out -join ' '), '(\d+\.\d+\.\d+)')
-      if ($m.Success) { return [version]$m.Groups[1].Value }
+      try {
+        $r = Invoke-Exe $p @('-v') $null 30
+        $m = [regex]::Match(($r.Out -join ' '), '(\d+\.\d+\.\d+)')
+        if ($m.Success) { return [version]$m.Groups[1].Value }
+      } catch { }
     }
   }
   return $null
+}
+
+# Characters that grafanadb-update.bat cannot take in the password: cmd splits
+# arguments on , ; = and spaces, and the .bat uses delayed expansion (!).
+function Test-BatPasswordBad([string]$Pw) { return ($Pw -match '[&|<>^%"!,;=\s]') }
+
+# A backup folder is complete when the Backup step got to its end. Folders
+# made before backup.ok existed are told by the log line of that same point.
+function Test-BackupComplete([string]$Dir) {
+  if (Test-Path (Join-Path $Dir 'backup.ok')) { return $true }
+  $log = Join-Path $Dir 'run.log'
+  return [bool]((Test-Path $log) -and (Select-String -Path $log -Pattern 'Backup done and checked (md5)' -SimpleMatch -Quiet))
+}
+
+# From the lines of a run.log (fixed texts of this tool): did that run change
+# the install and stop before a point where a new run can go on safely?
+function Get-RunLogState([string[]]$Lines) {
+  $s = [pscustomobject]@{ Open = $false; Why = $null }
+  function Last([string]$pat) {
+    for ($i = $Lines.Count - 1; $i -ge 0; $i--) { if ($Lines[$i] -match $pat) { return $i } }
+    return -1
+  }
+  if ((Last 'Backup done and checked \(md5\)') -lt 0) { return $s }
+  $setup = Last 'Setup is open\.'
+  if ($setup -lt 0) {
+    # Folders moved out for the setup, and then no setup: the install has no public folder.
+    if ((Last 'Scenario (MIGRATE|UPDATE)\.') -ge 0 -and (Last 'Moved out: public') -ge 0) {
+      $s.Open = $true; $s.Why = 'the old Grafana files were moved out, but the setup did not run'
+    }
+    return $s
+  }
+  $back = Last 'Customer grafana\.db and custom\.ini are back'
+  if ($back -lt $setup) {
+    $s.Open = $true; $s.Why = 'the setup ran, but the customer grafana.db and custom.ini were not put back'
+    return $s
+  }
+  if ((Last 'Scenario MIGRATE\.') -ge 0 -and (Last 'Dashboard answers:') -lt $back) {
+    $s.Open = $true; $s.Why = 'the first start (database migration) did not finish'
+  }
+  return $s
+}
+
+# rollback.log gets every rollback of that folder, one after the other: only
+# the last one counts, and it must have got to its end.
+function Test-RollbackDone([string]$Path) {
+  $l = @(Get-Content $Path -Encoding UTF8)
+  $start = -1; $done = -1
+  for ($i = 0; $i -lt $l.Count; $i++) {
+    if ($l[$i] -match '=== ROLLBACK') { $start = $i }
+    if ($l[$i] -match 'Rollback done') { $done = $i }
+  }
+  return ($done -ge 0 -and $done -gt $start)
+}
+
+# The newest run in the backup root, unless a rollback was done after it.
+function Get-LastRunState {
+  $s = [pscustomobject]@{ Open = $false; Why = $null; Dir = $null }
+  if (-not (Test-Path $BackupRoot)) { return $s }
+  try {
+    $dir = Get-ChildItem $BackupRoot -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d{8}_\d{6}$' -and (Test-Path (Join-Path $_.FullName 'run.log')) } |
+      Sort-Object Name -Descending | Select-Object -First 1
+    if (-not $dir) { return $s }
+    $runLog = Get-Item (Join-Path $dir.FullName 'run.log')
+    $rolled = @(Get-ChildItem $BackupRoot -Directory -ErrorAction SilentlyContinue |
+      ForEach-Object { Join-Path $_.FullName 'rollback.log' } | Where-Object { Test-Path $_ } |
+      Where-Object { (Get-Item $_).LastWriteTime -ge $runLog.LastWriteTime -and (Test-RollbackDone $_) })
+    if ($rolled.Count -gt 0) { return $s }
+    $r = Get-RunLogState @(Get-Content $runLog.FullName -Encoding UTF8)
+    $s.Open = $r.Open; $s.Why = $r.Why; $s.Dir = $dir.FullName
+  } catch { }
+  return $s
 }
 
 function Read-Password {
@@ -627,7 +760,7 @@ function Invoke-Detect {
     } catch { Log "Database '$DbName': cannot connect. Check the password." 'Red' }
   }
 
-  $d.Plugins = @(); $d.IniGaps = @(); $d.Obsolete = @(); $d.Stale = @(); $d.ErrBefore = @()
+  $d.Plugins = @(); $d.IniGaps = @(); $d.Obsolete = @(); $d.Stale = @(); $d.ErrBefore = @(); $d.ProvMissing = 0
   $d.Counts = Get-DbCounts
   if ($d.Existing) {
     $d.Plugins = @(Get-Plugins)
@@ -650,17 +783,32 @@ function Invoke-Detect {
     if ($d.Stale.Count -gt 0) { Log "Old datasource copies in public (left by an older version): $($d.Stale.Count)" 'Yellow' }
     $d.ErrBefore = @(Get-ErrorKinds (Get-LastBootLines) | Sort-Object -Unique)
     Log "Error kinds in the log of the running version: $($d.ErrBefore.Count)"
-    $d.IniGaps = @(Get-IniGaps (Get-Content $CustomIni))
+    $d.IniGaps = @(Get-IniGaps (Read-Ini))
     Log "custom.ini: $($d.IniGaps.Count) item(s) missing for this version."
     $c = $d.Counts
     if ($null -ne $c.OAuthUsers) {
       Log ("grafana.db: OAuth users {0}, without auth id {1}; legacy datasources {2}; datasources without db name {3}; old panel types {4}" -f `
         $c.OAuthUsers, $c.OAuthMissing, $c.LegacyDs, $c.DsNoDb, $c.OldPanels)
     } else { Log 'grafana.db: no sqlite3 yet; it is checked again after the setup.' 'Yellow' }
-    $d.Signout = Get-SignoutState (Get-Content $CustomIni)
+    $d.Signout = Get-SignoutState (Read-Ini)
+    $d.ProvMissing = @(@('plugins', 'alerting') | Where-Object { -not (Test-Path (Join-Path $ProvDir $_)) }).Count
     Invoke-OAuthCheck
   }
-  $d.FreeGb = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+  $d.LastRun = $null
+  if (-not $IgnoreLastRun) {
+    $d.LastRun = Get-LastRunState
+    if ($d.LastRun.Open) {
+      Log "The last run did not finish: $($d.LastRun.Why)." 'Red'
+      Log "Its backup folder: $($d.LastRun.Dir). Use Rollback with that folder, then start again." 'Red'
+      Log 'Only if the install was already fixed by hand: start this tool with -IgnoreLastRun.' 'Yellow'
+    }
+  }
+  # Get-PSDrive can return an empty Free on some servers; ask .NET first.
+  $free = $null
+  try { $free = (New-Object IO.DriveInfo 'C').AvailableFreeSpace } catch { }
+  if (-not $free) { try { $free = (Get-PSDrive C).Free } catch { } }
+  if (-not $free) { try { $free = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace } catch { } }
+  $d.FreeGb = [math]::Round([double]$free / 1GB, 1)
   Log "Free space on C: $($d.FreeGb) GB"
   return $d
 }
@@ -740,7 +888,7 @@ function Write-LogoutTarget {
 function Invoke-OAuthCheck {
   Title 'OAUTH (nothing is changed)'
   if (Test-Path $CustomIni) {
-    $l = @(Get-Content $CustomIni)
+    $l = @(Read-Ini)
     $s = 'auth.generic_oauth'
     $v = { param($k) Get-IniValue $l $s $k }
     if (-not (Get-SectionRange $l $s)) { Log "custom.ini: no [$s] section. OAuth is not set up here." 'Red' }
@@ -799,7 +947,7 @@ select count(*) from user where is_service_account = 0 and is_disabled = 1;
 # =================================================================== plan
 
 function New-Plan($d) {
-  $p = [ordered]@{ Scenario = $null; Stop = $null; Warn = $null; Steps = @() }
+  $p = [ordered]@{ Scenario = $null; Stop = $null; Warn = @(); Steps = @() }
   function Add($on, $name, $why) { $p.Steps += [pscustomobject]@{ On = [bool]$on; Name = $name; Why = $why } }
 
   if (-not $d.Existing) { $p.Scenario = 'NEW' }
@@ -811,6 +959,9 @@ function New-Plan($d) {
   elseif ($d.From -lt $d.To) { $p.Scenario = 'UPDATE' }
   else { $p.Scenario = 'REPAIR' }
 
+  # A run that stopped after the setup leaves an install that looks like REPAIR
+  # but still has the empty grafana.db of the setup, or a database not migrated.
+  if ($d.LastRun -and $d.LastRun.Open) { $p.Stop = 'The last run did not finish. Use Rollback with its backup folder, then start again.'; return $p }
   if ($p.Scenario -eq 'NEW' -and -not $script:SetupPath) { $p.Stop = 'No install here: choose the setup file.' }
   if (-not $d.PgVersion) { $p.Stop = 'PostgreSQL not found. Install PostgreSQL first (not with the setup check box: it installs version 11).' }
   elseif (-not $d.DbOk) { $p.Stop = "Cannot connect to database '$DbName'. Check the password." }
@@ -833,14 +984,19 @@ function New-Plan($d) {
   Add (($runSetup -and $oldOurs -gt 0) -or (-not $runSetup -and $oldLeft -gt 0)) 'Old mSupply plugins out' $(if ($runSetup) { "$oldOurs folder(s) of our plugins; the setup puts the new ones" }
       elseif ($oldLeft -gt 0) { "$oldLeft old folder(s) next to the new copy of the same plugin" } else { 'no old folders next to the new ones' })
   Add ($obsFree.Count -gt 0) 'Obsolete plugins out' $(if ($d.Obsolete.Count -eq 0) { 'none found' }
-      elseif ($obsUsed.Count -gt 0) { 'kept, still in use: ' + (($obsUsed | ForEach-Object { $_.Plugin.Id }) -join ', ') }
-      else { (($obsFree | ForEach-Object { $_.Plugin.Id }) -join ', ') + ': not in use' })
+      else {
+        $obsText = @()
+        if ($obsFree.Count -gt 0) { $obsText += 'out, not in use: ' + (($obsFree | ForEach-Object { '{0} ({1})' -f $_.Plugin.Id, $_.Plugin.Type }) -join ', ') }
+        if ($obsUsed.Count -gt 0) { $obsText += 'kept, in use or not known: ' + (($obsUsed | ForEach-Object { '{0} ({1})' -f $_.Plugin.Id, $_.Plugin.Type }) -join ', ') }
+        $obsText -join '; '
+      })
   Add ($runSetup -and $ex) 'Old Grafana files out' $(if ($runSetup) { 'public and plugins-bundled: the setup does not remove old files' } else { 'no setup in this run' })
   Add $runSetup 'Official setup' $(if ($runSetup) { "install $($d.To)" } else { 'same version: nothing to install' })
   Add ($runSetup -and $ex) 'Put back grafana.db and custom.ini' $(if ($runSetup) { 'the setup overwrites them with empty ones' } else { 'no setup in this run' })
   Add ($ex -and ($runSetup -or $d.IniGaps.Count -gt 0)) 'Add missing custom.ini keys' "$($d.IniGaps.Count) missing now"
   Add ($ex -and ($runSetup -or $staleN -gt 0)) 'Old datasource copies out' $(if ($runSetup) { 'only if "Old Grafana files out" was skipped' } else { "$staleN found" })
-  Add $ex 'Missing provisioning folders' 'conf\provisioning\plugins and alerting; created empty if missing'
+  Add ($ex -and ($runSetup -or $d.ProvMissing -gt 0)) 'Missing provisioning folders' $(if ($runSetup) { 'conf\provisioning\plugins and alerting; checked after the setup' }
+      elseif ($d.ProvMissing -gt 0) { "$($d.ProvMissing) missing in conf\provisioning; created empty" } else { 'conf\provisioning\plugins and alerting are there' })
   Add ($migrating -and (-not $known -or $c.OldPanels -gt 0)) 'Old panel types -> new' $(if (-not $migrating) { 'only before the first start of a new version' } elseif ($known) { "$($c.OldPanels) dashboard(s)" } else { 'counted after the setup' })
   Add $migrating 'First start (database migration)' $(if ($migrating) { "grafana.db moves from $($d.From) to $($d.To)" } else { 'no new major version' })
   Add $ex 'Datasources and OAuth logins' 'grafanadb-update.bat runs only if the counts are not zero'
@@ -854,7 +1010,10 @@ function New-Plan($d) {
 
   $ang = @($d.Plugins | Where-Object { $_.Angular -and -not $_.Ours })
   if ($ang.Count -gt 0 -and $d.To -and $d.To.Major -ge 12) {
-    $p.Warn = "These plugins look like Angular and will not load in $($d.To.Major): " + (($ang | ForEach-Object { $_.Id }) -join ', ')
+    $p.Warn += "These plugins look like Angular and will not load in $($d.To.Major): " + (($ang | ForEach-Object { $_.Id }) -join ', ')
+  }
+  if ($ex -and (Test-BatPasswordBad $script:Pw)) {
+    $p.Warn += 'The PostgreSQL password has a character that grafanadb-update.bat cannot take (& | < > ^ % " ! , ; = or space). If datasources or OAuth logins need a fix, that step will ask you to run the .bat by hand.'
   }
   return $p
 }
@@ -885,7 +1044,7 @@ function Show-Plan($p) {
     }
     $script:StepState[$s.Name] = $tag
   }
-  if ($p.Warn) { Log $p.Warn 'Yellow' }
+  foreach ($w in @($p.Warn)) { if ($w) { Log $w 'Yellow' } }
 }
 
 # =================================================================== run
@@ -893,6 +1052,7 @@ function Show-Plan($p) {
 function Invoke-Run($d, $p) {
   $ex = $d.Existing
   $script:PublicReplaced = $false
+  $script:BackupStarted = $false; $script:BackupOk = $false; $script:SvcWasRunning = $false; $script:FailedSteps = @()
   $script:Bk = Join-Path $BackupRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
   New-Item -ItemType Directory -Path $script:Bk -Force | Out-Null
   $script:TmpDir = $script:Bk
@@ -903,6 +1063,9 @@ function Invoke-Run($d, $p) {
 
   if (Enter-Step $p 'Backup') {
     if (-not (Confirm-Step 'Stop the service and copy everything')) { Fail 'No backup, no changes. Stopped.' }
+    $svcNow = Get-Svc
+    $script:SvcWasRunning = [bool]($svcNow -and $svcNow.Status -eq 'Running')
+    $script:BackupStarted = $true
     Stop-Dashboard
     $svc = Get-ItemProperty -Path $ServiceReg -ErrorAction SilentlyContinue
     if ($svc) {
@@ -919,6 +1082,9 @@ function Invoke-Run($d, $p) {
     $r = Invoke-Exe (Join-Path $script:Pg.Bin 'pg_dump.exe') @('-h', $DbHost, '-p', "$DbPort", '-U', $DbUser, '-w',
       '--schema-only', '-n', 'public', '-f', (Join-Path $script:Bk 'og_schema_before.sql'), $DbName)
     if ($r.Code -ne 0) { Fail ('pg_dump failed: ' + ($r.Out -join ' ')) }
+    # Rollback only takes a folder with this file (or, for older folders, the log line below).
+    Set-Content -Path (Join-Path $script:Bk 'backup.ok') -Value (Get-Date -Format 's') -Encoding ASCII
+    $script:BackupOk = $true
     Log 'Backup done and checked (md5). Database code saved, no rows.' 'Green'
   }
 
@@ -962,16 +1128,33 @@ function Invoke-Run($d, $p) {
     Log 'In the setup: give the PostgreSQL password, keep the other values.' 'Yellow'
     Log 'Do NOT tick "install PostgreSQL".' 'Yellow'
     if (-not (Confirm-Step 'Open the setup and wait until it is closed')) { Fail 'The next steps need the setup. Stopped.' }
-    $pr = Start-Process -FilePath (Resolve-Path $script:SetupPath).Path -PassThru
-    Log 'Setup is open. Waiting until it is closed...'
-    while (-not $pr.HasExited) { Wait-Sec 1 }
-    while (Get-Process -Name irsetup -ErrorAction SilentlyContinue) { Wait-Sec 2 }
+    # The setup cannot be stopped from here. A Stop is kept until it is closed,
+    # so the setup is never left running alone on a half-changed install.
+    $script:SetupOpen = $true
+    try {
+      $pr = Start-Process -FilePath (Resolve-Path $script:SetupPath).Path -PassThru
+      Log 'Setup is open. Waiting until it is closed...'
+      $told = $false
+      while (-not $pr.HasExited -or (Get-Process -Name irsetup -ErrorAction SilentlyContinue)) {
+        Wait-Quiet 1
+        if ($script:StopAsked -and -not $told) {
+          Log 'Stop is noted. Close the setup first; this tool stops right after. If the setup does not answer, end irsetup.exe in Task Manager.' 'Yellow'
+          $told = $true
+        }
+      }
+    } finally { $script:SetupOpen = $false }
     Log "Setup closed (exit code $($pr.ExitCode))."
+    if ($ex) { Wait-Quiet 5; Stop-Dashboard -NoStop }   # it started on an empty database
     if (-not (Test-Path (Join-Path $AppDir 'bin\grafana.exe'))) { Fail 'bin\grafana.exe is missing: the setup did not finish.' }
+    # An older install already has bin\grafana.exe, so the file alone proves nothing.
+    $got = Get-ExeVersion $AppDir -NewOnly
+    if ($got -and $d.To -and $got -ne $d.To) { Fail "bin\grafana.exe is version $got, not $($d.To): the setup did not finish." }
+    if (-not $got) { Log 'Cannot read the version of bin\grafana.exe after the setup. The start steps will check it.' 'Yellow' }
+    if ($null -ne $pr.ExitCode -and $pr.ExitCode -ne 0) { Log "The setup ended with exit code $($pr.ExitCode)." 'Yellow' }
     if (-not $d.Pg11 -and (Test-Path 'C:\Program Files\PostgreSQL\11\bin\psql.exe')) {
       Log 'PostgreSQL 11 was installed by the setup, so db-init ran. The database code check will show it.' 'Red'
     }
-    if ($ex) { Wait-Sec 5; Stop-Dashboard }   # it started on an empty database
+    if ($script:StopAsked) { Fail 'Stopped by user.' }
 
     # INSTALL-13.2.md troubleshooting: the service must run bin\grafana.exe server.
     # An old service can still point to bin\grafana-server.exe (removed in 13).
@@ -1005,7 +1188,7 @@ function Invoke-Run($d, $p) {
   }
 
   if (Enter-Step $p 'Add missing custom.ini keys') {
-    $ini = Get-Content $CustomIni
+    $ini = Read-Ini
     $gaps = @(Get-IniGaps $ini)
     if ($gaps.Count -eq 0) { Log 'Nothing missing.' 'Green'; Set-StepStatus $script:CurStep 'no change' }
     else {
@@ -1083,10 +1266,11 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
     Log ("Now: legacy datasources {0}, without db name {1}, OAuth users without auth id {2} of {3}" -f $c.LegacyDs, $c.DsNoDb, $c.OAuthMissing, $c.OAuthUsers)
     if (($c.LegacyDs + $c.DsNoDb + $c.OAuthMissing) -eq 0) { Log 'Nothing to fix. grafanadb-update.bat not needed.' 'Green'; Set-StepStatus $script:CurStep 'no change' }
     else {
-      if ($script:Pw -match '[&|<>^%" ]') {
-        Fail 'The password has a character that breaks grafanadb-update.bat (& | < > ^ % " or space). Run it by hand (INSTALL-13.2.md step 6).'
-      }
-      if (Confirm-Step 'Run grafanadb-update.bat (it makes its own grafana.db backup too)') {
+      if (Test-BatPasswordBad $script:Pw) {
+        # Not a stop: the run goes on to the final start, and the end lists this step.
+        Log 'The password has a character that breaks grafanadb-update.bat (& | < > ^ % " ! , ; = or space). After this run, stop the service and run it by hand (INSTALL-13.2.md step 6).' 'Red'
+        Set-StepStatus $script:CurStep 'failed'
+      } elseif (Confirm-Step 'Run grafanadb-update.bat (it makes its own grafana.db backup too)') {
         # The .bat writes to data\temp in its first step but creates the folder
         # only later. Without it the .bat stops before the OAuth part.
         $tempDir = Join-Path $AppDir 'data\temp'
@@ -1104,6 +1288,10 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
         Log ("After (bat exit {0}): legacy datasources {1}, without db name {2}, OAuth users without auth id {3} of {4}" -f `
           $bat.Code, $c.LegacyDs, $c.DsNoDb, $c.OAuthMissing, $c.OAuthUsers)
         if ($c.LegacyDs -ne 0 -or $c.DsNoDb -ne 0) { Fail 'Datasources not fixed. Read the migration_*.log in the backup folder.' }
+        if ($bat.Code -ne 0) {
+          if ($c.OAuthMissing -gt 0) { Log 'The .bat ends with 1 when an OAuth user still has no auth id. The next step is for them.' 'DarkGray' }
+          else { Log 'The .bat ended with an error but the counts are fixed. Read the migration_*.log in the backup folder.' 'Yellow' }
+        }
       }
     }
   }
@@ -1111,7 +1299,7 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
   $lookup = 'off'
   if (Enter-Step $p 'OAuth email lookup') {
     if ($null -eq $c) { $c = Get-DbCounts }
-    $isOn = ((Get-IniValue (Get-Content $CustomIni) 'auth' 'oauth_allow_insecure_email_lookup') -eq 'true')
+    $isOn = ((Get-IniValue (Read-Ini) 'auth' 'oauth_allow_insecure_email_lookup') -eq 'true')
     if ($c.OAuthMissing -gt 0) {
       Log "$($c.OAuthMissing) of $($c.OAuthUsers) OAuth users cannot log in yet." 'Yellow'
       Log 'With the lookup ON, they are linked by email at their first login (folders and permissions stay).'
@@ -1119,7 +1307,7 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
       if ($isOn) { Log 'It is already ON.'; $lookup = 'on' }
       elseif (Confirm-Step 'Turn the OAuth email lookup ON') {
         Stop-Dashboard
-        Save-Ini (Set-IniValue (Get-Content $CustomIni) 'auth' 'oauth_allow_insecure_email_lookup' 'true')
+        Save-Ini (Set-IniValue (Read-Ini) 'auth' 'oauth_allow_insecure_email_lookup' 'true')
         $lookup = 'on'
         Log 'OAuth email lookup ON.' 'Yellow'
       }
@@ -1127,14 +1315,14 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
       Log 'All OAuth users have an auth id, but the email lookup is still ON.'
       if (Confirm-Step 'Turn the OAuth email lookup OFF') {
         Stop-Dashboard
-        Save-Ini (Set-IniValue (Get-Content $CustomIni) 'auth' 'oauth_allow_insecure_email_lookup' 'false')
+        Save-Ini (Set-IniValue (Read-Ini) 'auth' 'oauth_allow_insecure_email_lookup' 'false')
         Log 'OAuth email lookup OFF.' 'Green'
       } else { $lookup = 'on' }
     } else { Log 'All OAuth users have an auth id. Lookup stays OFF.' 'Green'; Set-StepStatus $script:CurStep 'no change' }
   }
 
   if (Enter-Step $p 'OAuth logout address') {
-    $st = Get-SignoutState (Get-Content $CustomIni)
+    $st = Get-SignoutState (Read-Ini)
     if ($st.State -eq 'ok') { Log 'Logout address ends in #/logout.' 'Green'; Set-StepStatus $script:CurStep 'no change' }
     elseif (-not $st.Fix) { Log "Logout address: $($st.State). Nothing changed." 'Yellow'; Set-StepStatus $script:CurStep 'no change' }
     else {
@@ -1142,7 +1330,7 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
       Log 'Only .../dashboard-oauth/index.html#/logout ends the mSupply login. It is written between backquotes so the # part is kept.'
       if (Confirm-Step 'Set the logout address to .../dashboard-oauth/index.html#/logout') {
         Stop-Dashboard
-        Save-Ini (Set-IniValue (Get-Content $CustomIni) 'auth' 'signout_redirect_url' $st.Fix)
+        Save-Ini (Set-IniValue (Read-Ini) 'auth' 'signout_redirect_url' $st.Fix)
         Log 'Logout address set.' 'Green'
       }
     }
@@ -1174,7 +1362,9 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
     $offset = Get-LogSize
     Start-Dashboard
     $h = Wait-Health 10
-    if ($d.To -and "$($h.version)" -ne "$($d.To)") { Log "Version is $($h.version), setup was $($d.To)." 'Yellow' }
+    if ($d.To -and ("$($h.version)" -replace '[^\d\.].*$', '') -ne "$($d.To)") {
+      Log "Version is $($h.version), setup was $($d.To)." 'Red'; Set-StepStatus $script:CurStep 'failed'
+    }
     Log 'Reading the log of this start...'
     Wait-Sec 15
     $new = Read-LogFrom $offset
@@ -1194,19 +1384,20 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
     $known = @($kinds | Where-Object { $prev -contains $_ })
     $fresh = @($kinds | Where-Object { $prev -notcontains $_ })
     if ($known.Count -gt 0) {
-      Log "Errors that the old version had too (not from this run): $($known.Count) line(s)" 'DarkGray'
+      $knownText = $(if ($p.Scenario -eq 'REPAIR') { 'Errors that were already in the log before this run' } else { 'Errors that the old version had too (not from this run)' })
+      Log "${knownText}: $($known.Count) line(s)" 'DarkGray'
       $known | Group-Object | ForEach-Object { Log ("    {0} x {1}" -f $_.Count, $_.Name) 'DarkGray' }
     }
     # INSTALL-13.2.md: addresses left as localhost are the usual reason logins go wrong.
     # Only the key names go to the log, never the addresses.
-    $iniNow = Get-Content $CustomIni
+    $iniNow = Read-Ini
     $local = @(@(@('server', 'domain'), @('server', 'root_url'), @('auth.generic_oauth', 'auth_url'), @('auth.generic_oauth', 'token_url'),
       @('auth.generic_oauth', 'api_url')) | Where-Object { "$(Get-IniValue $iniNow $_[0] $_[1])" -match 'localhost|127\.0\.0\.1' } |
       ForEach-Object { '[{0}] {1}' -f $_[0], $_[1] })
     if ($local.Count -gt 0) {
       Log "custom.ini still has localhost in: $($local -join ', '). Set the customer address there (INSTALL-13.2.md, new customer step 3)." 'Yellow'
     }
-    if ((Get-SignoutState (Get-Content $CustomIni)).State -ne 'OAuth is off') { Write-LogoutTarget }
+    if ((Get-SignoutState (Read-Ini)).State -ne 'OAuth is off') { Write-LogoutTarget }
     if ($fresh.Count -eq 0) { Log 'New errors: none.' 'Green' }
     else {
       Log "New errors: $($fresh.Count) line(s). Check these:" 'Red'
@@ -1216,12 +1407,40 @@ update library_element set model = replace(model, '$o', '$n') where instr(model,
   }
   Close-Step
 
+  $script:FailedSteps = @($p.Steps | Where-Object { $script:StepState[$_.Name] -eq 'failed' } | ForEach-Object { $_.Name })
+  $skippedSteps = @($p.Steps | Where-Object { $script:StepState[$_.Name] -eq 'skipped' } | ForEach-Object { $_.Name })
   Title 'DONE'
-  Log ("Scenario: {0}. Version: {1}. OAuth email lookup: {2}." -f $p.Scenario, $(if ($h) { $h.version } else { '?' }), $lookup) 'Green'
+  Log ("Scenario: {0}. Version: {1}. OAuth email lookup: {2}." -f $p.Scenario, $(if ($h) { $h.version } else { '?' }), $lookup) $(if ($script:FailedSteps.Count -gt 0) { 'Yellow' } else { 'Green' })
+  if ($script:FailedSteps.Count -gt 0) { Log "NOT all good. Steps to check (marked failed): $($script:FailedSteps -join '; ')" 'Red' }
+  if ($skippedSteps.Count -gt 0) { Log "Steps skipped by you: $($skippedSteps -join '; ')" 'Yellow' }
   Log "Backup and logs: $($script:Bk)"
   Log 'Now test in the browser: login with a real mSupply user, a table (and its export), a region map, the world map.'
   Log 'If a panel shows a plugin error, clear the browser cache and open the page again.'
   if ($ex) { Log 'To go back: Rollback, and choose this backup folder.' }
+}
+
+# After a run that failed or was stopped: what to tell the operator. When only
+# the Backup step ran, nothing was changed, so the service is started again.
+function Get-FailAdvice {
+  $out = @()
+  if ($script:BackupOk) {
+    $out += "The backup is in $($script:Bk)."
+    $out += 'To go back: Rollback..., then choose that folder.'
+    $svc = Get-Svc
+    if ($svc -and $svc.Status -eq 'Stopped') { $out += 'The dashboard service is stopped now.' }
+  } elseif ($script:BackupStarted) {
+    $line = 'Nothing in the install was changed.'
+    if ($script:SvcWasRunning) {
+      $up = $false
+      try { $script:StopAsked = $false; Start-Dashboard; $up = $true } catch { }
+      $line += $(if ($up) { ' The service was started again.' } else { ' The service could NOT be started again: start it in Windows Services.' })
+    }
+    $out += $line
+    if ($script:Bk -and (Test-Path (Join-Path $script:Bk 'install'))) {
+      $out += "The backup in $($script:Bk) is NOT complete: do not use it for Rollback."
+    }
+  }
+  return $out
 }
 
 # =================================================================== rollback
@@ -1231,12 +1450,31 @@ function Invoke-Rollback {
   if (-not $dir -or -not (Test-Path (Join-Path $dir 'install'))) {
     Fail 'Choose a backup folder made by this tool (it has an "install" folder inside).'
   }
+  # Rollback mirrors the folder: from a copy that stopped halfway it would
+  # delete every file that was not copied yet, grafana.db included.
+  if (-not (Test-BackupComplete $dir)) {
+    Fail 'This backup did not get to its end, so it is not complete. Rollback from it would delete files. Choose another backup folder.'
+  }
   $script:Bk = $dir
   Start-LogFile (Join-Path $dir 'rollback.log')
   Title 'ROLLBACK'
+  $bkVer = Get-ExeVersion (Join-Path $dir 'install')
+  $bkWhen = (Get-Item (Join-Path $dir 'install')).CreationTime.ToString('yyyy-MM-dd HH:mm')
+  $bkInfo = "Grafana $(if ($bkVer) { $bkVer } else { '?' }), copied on $bkWhen"
+  Log "This backup has: $bkInfo."
   Log "Everything in $AppDir goes back to the copy in $dir\install."
-  if (-not (Confirm-Yes "Put back the install from $dir ? The dashboard is offline for some minutes.")) { Fail 'Stopped by user.' }
+  if (-not (Confirm-Yes "Put back the install from $dir ?`r`nIt has $bkInfo.`r`nThe dashboard is offline for some minutes.")) { Fail 'Stopped by user.' }
   Stop-Dashboard
+  # What is there now is kept, so a rollback from the wrong folder can be undone.
+  $keep = Join-Path $dir ('before-rollback_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+  try {
+    New-Item -ItemType Directory -Path $keep -Force | Out-Null
+    foreach ($f in $GrafanaDb, $CustomIni) { if (Test-Path $f) { Copy-Item $f $keep -Force } }
+    Log "The grafana.db and custom.ini of now are kept in $keep."
+  } catch {
+    Log "Could not keep a copy of the grafana.db and custom.ini of now: $($_.Exception.Message)" 'Yellow'
+    if (-not (Confirm-Yes 'Could not keep a copy of the grafana.db and custom.ini of now. Go on with the rollback?')) { Fail 'Stopped by user.' }
+  }
   Log 'Copying the old install back...'
   $r = Invoke-Exe 'robocopy.exe' @((Join-Path $dir 'install'), $AppDir, '/MIR', '/R:1', '/W:1', '/NFL', '/NDL', '/NP')
   if ($r.Code -ge 8) { Fail "robocopy failed (code $($r.Code))." }
@@ -1370,20 +1608,25 @@ function Show-Gui {
     $script:Finished = $false
     try {
       $null = Invoke-Run $script:D $script:P
-      [void][System.Windows.Forms.MessageBox]::Show($f, "Done.`r`nNow test in the browser.`r`nLog: $($script:Bk)\run.log", $AppTitle, 'OK', 'Information')
+      if ($script:FailedSteps.Count -gt 0) {
+        [void][System.Windows.Forms.MessageBox]::Show($f, "Finished, but NOT all good. Check these steps in the log:`r`n- $($script:FailedSteps -join "`r`n- ")`r`n`r`nLog: $($script:Bk)\run.log", $AppTitle, 'OK', 'Warning')
+      } else {
+        [void][System.Windows.Forms.MessageBox]::Show($f, "Done.`r`nNow test in the browser.`r`nLog: $($script:Bk)\run.log", $AppTitle, 'OK', 'Information')
+      }
       $script:Finished = $true
     } catch {
       Set-StepStatus $script:CurStep 'failed'
       Log "ERROR: $($_.Exception.Message)" 'Red'
       $msg = "Stopped: $($_.Exception.Message)"
-      if ($script:Bk -and (Test-Path (Join-Path $script:Bk 'install'))) {
-        $msg += "`r`n`r`nThe backup is in $($script:Bk).`r`nTo go back: Rollback..., then choose that folder."
-        Log "Backup is in $($script:Bk). To go back: Rollback... and choose that folder." 'Yellow'
+      $advice = @(Get-FailAdvice)
+      if ($advice.Count -gt 0) {
+        $msg += "`r`n`r`n" + ($advice -join "`r`n")
+        Log ($advice -join ' ') 'Yellow'
       }
       [void][System.Windows.Forms.MessageBox]::Show($f, $msg, $AppTitle, 'OK', 'Error')
     } finally {
       $script:CurStep = $null
-      $lblNext.Text = $(if ($script:Finished) { 'Finished. Test in the browser, then click Close.' } else { '' })
+      $lblNext.Text = $(if (-not $script:Finished) { '' } elseif ($script:FailedSteps.Count -gt 0) { 'Finished with steps to check (red in the list). Read the log, then click Close.' } else { 'Finished. Test in the browser, then click Close.' })
       $btnRun.Enabled = $false; $btnSkip.Enabled = $false
       & $setIdle $true
     }
@@ -1426,7 +1669,11 @@ function Show-Gui {
 
   $f.Add_FormClosing({
     param($s, $e)
-    if ($script:Busy) {
+    if ($script:SetupOpen) {
+      [void][System.Windows.Forms.MessageBox]::Show($f, 'The setup is still open. Close the setup first.', $AppTitle, 'OK', 'Warning')
+      $e.Cancel = $true
+    }
+    elseif ($script:Busy) {
       if (Confirm-Yes 'A step is running. Stop and close?') { $script:Choice = 'Q'; $script:StopAsked = $true }
       else { $e.Cancel = $true }
     }
@@ -1466,12 +1713,14 @@ try {
   if ($PlanOnly) { Log ''; Log 'Plan only: nothing was changed.' 'Green'; exit 0 }
   if (-not (Confirm-Yes "Scenario $($p.Scenario). Start now?")) { throw 'Stopped by user.' }
   Invoke-Run $d $p
+  if ($script:FailedSteps.Count -gt 0) { exit 2 }
 } catch {
   if ($script:Ui) { throw }
   Write-Host ''
   Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
-  if ($script:Bk -and (Test-Path (Join-Path $script:Bk 'install'))) {
-    Write-Host "Backup is in $($script:Bk). To go back: dashboard-install-assistant.ps1 -Console -Rollback -BackupDir `"$($script:Bk)`"" -ForegroundColor Yellow
+  foreach ($line in @(Get-FailAdvice)) { Write-Host $line -ForegroundColor Yellow }
+  if ($script:BackupOk) {
+    Write-Host "In text mode: dashboard-install-assistant.ps1 -Console -Rollback -BackupDir `"$($script:Bk)`"" -ForegroundColor Yellow
   }
   exit 1
 } finally {

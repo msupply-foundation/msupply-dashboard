@@ -72,7 +72,13 @@ The assistant uses the paths of the official installer. It does not ask for them
 
 - Check and plan only read. Nothing changes until Start.
 - Nothing runs by itself after Start. Each step waits for Run step, Skip step or Stop.
-- The backup is first. If it fails or the md5 check fails, nothing else runs.
+- The backup is first. If it fails or the md5 check fails, nothing else runs, and the service is started again because nothing was changed.
+- A backup that did not get to its end cannot be used for Rollback. Rollback mirrors the folder, so a partial copy would delete files.
+- If the last run stopped after the setup and before the customer files were back (or, on MIGRATE, before the first start finished), the next Check stops and asks for a Rollback first. `-IgnoreLastRun` skips this, for an install that was already fixed by hand.
+- While the setup is open, the window cannot be closed and a Stop is kept: the assistant stops right after the setup is closed, and on an existing install it stops the service first.
+- After the setup, `bin\grafana.exe` must have the version of the setup file. If not, the run stops (a cancelled setup).
+- If a step is `failed`, the end message and the log list the steps to check instead of a plain "Done", and text mode ends with exit code 2.
+- `custom.ini` is written back in the encoding it was read in (line ends become CRLF, as before).
 - It stops before any change if: the setup is older than the installed version, PostgreSQL is not found, the password does not connect, C: has less than 5 GB free, or the file is `dashboard-upgrade-*.exe`.
 - A fix runs only when its count is not 0. Otherwise the step ends as `no change`.
 - The password stays in memory. psql gets it through `PGPASSWORD`, which is removed at the end. `grafanadb-update.bat` gets it on the command line, as in the guide.
@@ -121,10 +127,13 @@ Each run writes `C:\mSupply-upgrade-backup\<date_time>\`:
 | `og_schema_before.sql` | PostgreSQL code of schema `public` (no rows) |
 | `pg_fingerprint_before.txt`, `pg_fingerprint_after.txt` | md5 of each function, procedure and view |
 | `run.log` | Everything the assistant did |
+| `backup.ok` | Written when the backup is complete and checked. Rollback asks for it (or, in folders from older builds, for the "Backup done and checked" line in `run.log`) |
+| `before-rollback_<date_time>\` | `grafana.db` and `custom.ini` as they were just before a Rollback |
+| `rollback.log` | Everything a Rollback did |
 | `plugins_old\`, `plugins_obsolete\`, `grafana_old\`, `public_datasource_old\` | Folders it moved out |
 | `migration_*.log` | Log of `grafanadb-update.bat`, if it ran |
 
-**Rollback...** stops the service, mirrors `install\` back to `C:\Program Files\mSupply Dashboard`, writes back the service settings from `service.json`, starts the service and checks `/api/health`. It works after a run that stopped with an error and after a run that finished. It also works for an upgrade: it puts back the old Grafana version, not only the two files.
+**Rollback...** shows the Grafana version and the date of the chosen backup, stops the service, keeps the current `grafana.db` and `custom.ini` in `before-rollback_<date_time>\`, mirrors `install\` back to `C:\Program Files\mSupply Dashboard`, writes back the service settings from `service.json`, starts the service and checks `/api/health`. It works after a run that stopped with an error and after a run that finished. It also works for an upgrade: it puts back the old Grafana version, not only the two files.
 
 Rollback does not change PostgreSQL. If the database code changed, the step "Database code (db-init)" is `failed` and `og_schema_before.sql` has the old code. Rollback puts back `grafana.db` from before the run, so dashboard changes made after the upgrade are lost.
 
@@ -137,7 +146,7 @@ powershell -ExecutionPolicy Bypass -File .\dashboard-install-assistant.ps1 -Cons
 powershell -ExecutionPolicy Bypass -File .\dashboard-install-assistant.ps1 -Console -Rollback -BackupDir C:\mSupply-upgrade-backup\<date_time>
 ```
 
-Parameters: `-DbUser` (postgres), `-DbPort` (5432), `-DbName` (dashboard), `-DbHost` (localhost), `-BackupRoot`, `-MigrationTimeoutMin` (30).
+Parameters: `-DbUser` (postgres), `-DbPort` (5432), `-DbName` (dashboard), `-DbHost` (localhost), `-BackupRoot`, `-MigrationTimeoutMin` (30), `-IgnoreLastRun`.
 
 ## Build
 
@@ -154,12 +163,13 @@ Invoke-ps2exe .\dashboard-install-assistant.ps1 .\dashboard-install-assistant.ex
 | MIGRATE 12.3.1 to 13.2.2 (window) | ok: no new errors in the log; login, table and export, region map and world map ok in the browser |
 | REPAIR on 13.2.2 (window and exe) | ok: all fixes `no change`, no new errors |
 | Rollback 13.2.2 to 12.3.1 (window) | ok |
-| MIGRATE 8.5 to 13.2.2 | in progress |
+| MIGRATE 8.5 to 13.2.2 (exe) | ok: migration, browser checks, REPAIR after it with no change, rollback |
 | NEW install | in progress |
+| MIGRATE 8.5 to 13.2.2 with the changes of 2026-11-24 (script) | ok: backup check, setup version check, `custom.ini` write, migration, browser checks; the plan after it is REPAIR. The new rollback and stop paths were checked in PowerShell 7 with the Windows parts replaced by stand-ins |
 
 ## Not covered
 
 - Signing the plugins: that is the `Sign mSupply Plugins.exe` app in `data\plugins\_sign`, after the install.
 - Panel content changes after the upgrade (for example a gauge that shows `?column?`, or a custom logo in `public\img`): see the INSTALL-13.2.md troubleshooting.
 - Servers that use the report scheduler for schedules: on Grafana 13 new schedules cannot be created. These servers need their own plan.
-- A PostgreSQL password with `& | < > ^ % "` or a space: `grafanadb-update.bat` cannot get it. The assistant stops at that step and says so.
+- A PostgreSQL password with `& | < > ^ % " ! , ; =` or a space: `grafanadb-update.bat` cannot get it. The plan warns about it. If the `.bat` is needed, that step is marked `failed`, the run goes on to the final start, and the `.bat` has to be run by hand.
